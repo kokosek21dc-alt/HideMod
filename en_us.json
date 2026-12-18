@@ -1,6 +1,7 @@
 {
-  "key.hidemod.toggle": "Ukryj / pokaz graczy",
-  "key.hidemod.mark": "Zawsze widoczny: dodaj / usun (celownik na graczu)",
+  "key.hidemod.toggle": "Ukryj / pokaz graczy i moby",
+  "key.hidemod.mark": "Zawsze widoczny: dodaj / usun (celownik na bycie)",
   "key.hidemod.clear": "Wyczysc liste zawsze widocznych",
+  "key.hidemod.mobs": "Ukrywanie mobow: wlacz / wylacz",
   "key.category.hidemod.main": "Hide Players"
 }
