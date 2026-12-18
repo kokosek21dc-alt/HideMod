@@ -1,5 +1,6 @@
 {
   "key.hidemod.toggle": "Ukryj / pokaz graczy",
-  "key.hidemod.mark_npc": "Oznacz / odznacz NPC (celownik na NPC)",
+  "key.hidemod.mark": "Zawsze widoczny: dodaj / usun (celownik na graczu)",
+  "key.hidemod.clear": "Wyczysc liste zawsze widocznych",
   "key.category.hidemod.main": "Hide Players"
 }

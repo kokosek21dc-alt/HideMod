@@ -12,6 +12,8 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
 import net.minecraft.world.entity.Entity;
 import org.lwjgl.glfw.GLFW;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -20,68 +22,120 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.regex.Pattern;
 
 /**
  * Mod tylko po stronie klienta.
  *
- * H - ukryj / pokaz prawdziwych graczy (nie widac ich ani nametagow, nie maja hitboxa).
- * J - najedz celownikiem na NPC i wcisnij: oznaczasz go jako NPC (nigdy nie bedzie ukrywany).
- *     Wcisniecie jeszcze raz na tym samym NPC odznacza go. Lista zapisuje sie w pliku
- *     config/hidemod-npc.txt (jeden nick na linie).
+ * H - po wcisnieciu ukrywa WSZYSTKICH graczy (modele, nametagi i hitboxy), z wyjatkiem tych z listy.
+ *     Wcisniecie jeszcze raz pokazuje wszystkich.
+ * J - najedz celownikiem na gracza/NPC i wcisnij: trafia na liste wyjatkow (zawsze widoczny).
+ *     Wcisniecie jeszcze raz na nim usuwa go z listy. Oznaczaj PRZED wcisnieciem H
+ *     (ukrytych graczy nie da sie wycelowac).
+ * K - czysci cala liste wyjatkow.
  *
- * Wylaczenie ukrywania dziala natychmiast - gracze caly czas istnieja w swiecie, tylko ich nie rysujemy.
+ * Lista zapisuje sie w config/hidemod-widoczni.txt (jeden nick na linie).
+ *
+ * Tryb normalny: gracze sa tylko nie rysowani i nietrafialni (wylaczenie dziala od razu).
+ * Tryb awaryjny: wlacza sie sam, gdy "haki" w renderowaniu gry nie dzialaja - wtedy gracze
+ * sa usuwani ze swiata (znikaja, ale po wylaczeniu wracaja dopiero, gdy znow wejda w zasieg).
  */
 public class HideMod implements ClientModInitializer {
 
-    // Prawdziwy nick w Minecrafcie: 3-16 znakow, litery/cyfry/podkreslnik.
-    // Byty o innych "nickach" (spacje, polskie znaki, krotkie/dlugie napisy) traktujemy jak NPC.
-    private static final Pattern REAL_NICK = Pattern.compile("^[A-Za-z0-9_]{3,16}$");
+    private static final Logger LOGGER = LoggerFactory.getLogger("HideMod");
 
     private static final KeyMapping.Category CATEGORY =
             KeyMapping.Category.register(Identifier.fromNamespaceAndPath("hidemod", "main"));
 
-    private static final Set<String> npcNames = ConcurrentHashMap.newKeySet();
+    // Nicki, ktorych NIE ukrywamy
+    private static final Set<String> visibleNames = ConcurrentHashMap.newKeySet();
     private static volatile boolean hidden = false;
+
+    /** Ustawiane przez mixin renderowania, gdy ten naprawde dziala. */
+    public static volatile boolean renderMixinActive = false;
+    private boolean mixinLogged = false;
 
     private KeyMapping toggleKey;
     private KeyMapping markKey;
-    private Path npcFile;
+    private KeyMapping clearKey;
+    private Path listFile;
 
     @Override
     public void onInitializeClient() {
-        npcFile = FabricLoader.getInstance().getConfigDir().resolve("hidemod-npc.txt");
-        loadNpcs();
+        listFile = FabricLoader.getInstance().getConfigDir().resolve("hidemod-widoczni.txt");
+        loadList();
 
         toggleKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
                 "key.hidemod.toggle", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_H, CATEGORY));
         markKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
-                "key.hidemod.mark_npc", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_J, CATEGORY));
+                "key.hidemod.mark", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_J, CATEGORY));
+        clearKey = KeyBindingHelper.registerKeyBinding(new KeyMapping(
+                "key.hidemod.clear", InputConstants.Type.KEYSYM, GLFW.GLFW_KEY_K, CATEGORY));
 
+        ClientTickEvents.START_CLIENT_TICK.register(this::onTick);
         ClientTickEvents.END_CLIENT_TICK.register(this::onTick);
+
+        LOGGER.info("[HideMod] zaladowany");
     }
 
     private void onTick(Minecraft client) {
+        if (renderMixinActive && !mixinLogged) {
+            mixinLogged = true;
+            LOGGER.info("[HideMod] mixin renderowania dziala (tryb normalny)");
+        }
+
         while (toggleKey.consumeClick()) {
             hidden = !hidden;
-            say(client, hidden ? "Gracze: UKRYCI" : "Gracze: WIDOCZNI");
+            if (hidden) {
+                say(client, "Gracze: UKRYCI (" + summary(client) + ", "
+                        + (renderMixinActive ? "tryb normalny" : "tryb awaryjny") + ")");
+            } else {
+                say(client, "Gracze: WIDOCZNI");
+            }
         }
 
         while (markKey.consumeClick()) {
             Entity target = client.crosshairPickEntity;
             if (target instanceof AbstractClientPlayer && target != client.player) {
                 String name = target.getScoreboardName();
-                if (npcNames.add(name)) {
-                    say(client, "Oznaczono jako NPC: " + name);
+                if (visibleNames.add(name)) {
+                    say(client, "Zawsze widoczny: " + name);
                 } else {
-                    npcNames.remove(name);
-                    say(client, "Odznaczono NPC: " + name);
+                    visibleNames.remove(name);
+                    say(client, "Usunieto z listy widocznych: " + name);
                 }
-                saveNpcs();
+                saveList();
             } else {
-                say(client, "Najedz celownikiem na NPC i wcisnij ponownie");
+                say(client, "Najedz celownikiem na gracza/NPC i wcisnij ponownie");
             }
         }
+
+        while (clearKey.consumeClick()) {
+            visibleNames.clear();
+            saveList();
+            say(client, "Wyczyszczono liste widocznych");
+        }
+
+        // Tryb awaryjny: jesli mixin renderowania nie dziala, usuwamy graczy ze swiata
+        if (hidden && !renderMixinActive && client.level != null && client.player != null) {
+            for (AbstractClientPlayer p : new ArrayList<>(client.level.players())) {
+                if (p != client.player && !isException(p)) {
+                    client.level.removeEntity(p.getId(), Entity.RemovalReason.DISCARDED);
+                }
+            }
+        }
+    }
+
+    /** "ukrywam X z Y": ilu z widocznych dookola "graczy" zniknie (reszta jest na liscie wyjatkow). */
+    private static String summary(Minecraft client) {
+        if (client.level == null) return "brak swiata";
+        int total = 0;
+        int hide = 0;
+        for (AbstractClientPlayer p : client.level.players()) {
+            if (p == client.player) continue;
+            total++;
+            if (!isException(p)) hide++;
+        }
+        return "ukrywam " + hide + " z " + total;
     }
 
     private static void say(Minecraft client, String text) {
@@ -95,23 +149,20 @@ public class HideMod implements ClientModInitializer {
         if (!hidden) return false;
         if (!(entity instanceof AbstractClientPlayer)) return false;
         if (entity == Minecraft.getInstance().player) return false;
-        return isRealPlayer(entity);
+        return !isException(entity);
     }
 
-    private static boolean isRealPlayer(Entity entity) {
+    private static boolean isException(Entity entity) {
         String name = entity.getScoreboardName();
-        if (name == null) return false;
-        if (npcNames.contains(name)) return false;               // recznie oznaczony NPC
-        if (entity.getUUID().version() == 2) return false;       // NPC-e z Citizens maja UUID v2
-        return REAL_NICK.matcher(name).matches();                // nick musi wygladac jak prawdziwy
+        return name != null && visibleNames.contains(name);
     }
 
-    private void loadNpcs() {
+    private void loadList() {
         try {
-            if (Files.exists(npcFile)) {
-                for (String line : Files.readAllLines(npcFile)) {
+            if (Files.exists(listFile)) {
+                for (String line : Files.readAllLines(listFile)) {
                     String name = line.trim();
-                    if (!name.isEmpty()) npcNames.add(name);
+                    if (!name.isEmpty()) visibleNames.add(name);
                 }
             }
         } catch (IOException ignored) {
@@ -119,10 +170,10 @@ public class HideMod implements ClientModInitializer {
         }
     }
 
-    private void saveNpcs() {
+    private void saveList() {
         try {
-            List<String> lines = new ArrayList<>(npcNames);
-            Files.write(npcFile, lines);
+            List<String> lines = new ArrayList<>(visibleNames);
+            Files.write(listFile, lines);
         } catch (IOException ignored) {
             // nie udalo sie zapisac - lista dziala do konca sesji
         }
